@@ -4,6 +4,7 @@ import * as THREE from 'three';
 import { flightTelemetry, useFlightStore } from './store/useFlightStore';
 import { TerrainManager } from './world/TerrainManager';
 import { SkyAndWeather } from './world/SkyAndWeather';
+import { SkyRings } from './world/SkyRings';
 import { FlightController } from './flight/FlightController';
 import { soundEngine } from './audio/SoundEngine';
 import { HUD } from './ui/HUD';
@@ -48,6 +49,7 @@ export const App: React.FC = () => {
       >
         <SkyAndWeather />
         <TerrainManager />
+        <SkyRings />
         <FlightController />
         <AudioBridge />
       </Canvas>

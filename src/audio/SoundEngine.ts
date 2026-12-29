@@ -180,6 +180,38 @@ class ProceduralSoundEngine {
       this.padGain.gain.setTargetAtTime(0.022 + speedNorm * 0.008, now, 0.5);
     }
   }
+
+  /**
+   * Plays a warm ascending pentatonic chime + gentle airy whoosh when passing through a sky ring.
+   */
+  playRingChime(streak: number, pathComplete: boolean) {
+    if (!this.started || !this.ctx || !this.masterGain) return;
+    const ctx = this.ctx;
+    const now = ctx.currentTime;
+
+    // Warm C-major pentatonic scale ascending with streak
+    const pentatonic = [523.25, 587.33, 659.25, 783.99, 880.0, 1046.5, 1174.66, 1318.51];
+    const baseIdx = Math.min(Math.max(0, streak - 1), pentatonic.length - 1);
+    const notes = pathComplete
+      ? [pentatonic[baseIdx], pentatonic[Math.min(baseIdx + 2, pentatonic.length - 1)], 1567.98]
+      : [pentatonic[baseIdx], pentatonic[Math.min(baseIdx + 2, pentatonic.length - 1)]];
+
+    notes.forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = idx === 0 ? 'triangle' : 'sine';
+      osc.frequency.setValueAtTime(freq, now + idx * 0.06);
+
+      gain.gain.setValueAtTime(0.0001, now + idx * 0.06);
+      gain.gain.linearRampToValueAtTime(pathComplete ? 0.14 : 0.11, now + idx * 0.06 + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.06 + (pathComplete ? 1.15 : 0.72));
+
+      osc.connect(gain);
+      gain.connect(this.masterGain!);
+      osc.start(now + idx * 0.06);
+      osc.stop(now + idx * 0.06 + 1.25);
+    });
+  }
 }
 
 export const soundEngine = new ProceduralSoundEngine();

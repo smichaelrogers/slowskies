@@ -11,6 +11,7 @@ import {
   RotateCcw,
   Shuffle,
   SlidersHorizontal,
+  Sparkles,
   Volume2,
   VolumeX,
   X,
@@ -19,6 +20,7 @@ import {
   AircraftId,
   BiomeId,
   CameraMode,
+  DrawDistanceId,
   flightTelemetry,
   useFlightStore,
   WeatherId,
@@ -62,6 +64,12 @@ const WEATHER_LIST: Array<{ id: WeatherId; label: string }> = [
   { id: 'rain', label: 'Rain' },
 ];
 
+const DISTANCE_LIST: Array<{ id: DrawDistanceId; label: string }> = [
+  { id: 'normal', label: 'Normal' },
+  { id: 'far', label: 'Far' },
+  { id: 'ultra', label: 'Ultra' },
+];
+
 const TIME_PRESETS = [
   { label: 'Dawn', hour: 6.4 },
   { label: 'Noon', hour: 12.5 },
@@ -81,6 +89,8 @@ export const HUD: React.FC = () => {
   const hudVisible = useFlightStore((s) => s.hudVisible);
   const controlsOpen = useFlightStore((s) => s.controlsOpen);
   const showHelp = useFlightStore((s) => s.showHelp);
+  const ringsEnabled = useFlightStore((s) => s.ringsEnabled);
+  const drawDistance = useFlightStore((s) => s.drawDistance);
 
   const setBiome = useFlightStore((s) => s.setBiome);
   const setAircraft = useFlightStore((s) => s.setAircraft);
@@ -95,9 +105,21 @@ export const HUD: React.FC = () => {
   const setControlsOpen = useFlightStore((s) => s.setControlsOpen);
   const setShowHelp = useFlightStore((s) => s.setShowHelp);
   const resetFlight = useFlightStore((s) => s.resetFlight);
+  const setRingsEnabled = useFlightStore((s) => s.setRingsEnabled);
+  const respawnRings = useFlightStore((s) => s.respawnRings);
+  const setDrawDistance = useFlightStore((s) => s.setDrawDistance);
 
-  // Throttled 8Hz telemetry readout for smooth UI without 60fps React re-renders
-  const [readout, setReadout] = useState({ alt: 75, speed: 64, heading: 0, throttle: 60 });
+  // Throttled 10Hz telemetry readout for smooth UI without 60fps React re-renders
+  const [readout, setReadout] = useState({
+    alt: 75,
+    speed: 64,
+    heading: 0,
+    throttle: 60,
+    boost: 0,
+    streak: 0,
+    ringsCleared: 0,
+    pathComplete: false,
+  });
 
   useEffect(() => {
     const id = window.setInterval(() => {
@@ -106,8 +128,12 @@ export const HUD: React.FC = () => {
         speed: Math.round(flightTelemetry.speed * 2.4), // stylized knots
         heading: Math.round(flightTelemetry.heading),
         throttle: Math.round(flightTelemetry.throttle * 100),
+        boost: flightTelemetry.boostStrength,
+        streak: flightTelemetry.ringStreak,
+        ringsCleared: flightTelemetry.ringsCleared,
+        pathComplete: flightTelemetry.lastRingPathComplete,
       });
-    }, 125);
+    }, 100);
     return () => window.clearInterval(id);
   }, []);
 
@@ -123,6 +149,26 @@ export const HUD: React.FC = () => {
           <span>Show HUD</span>
         </button>
       )}
+
+      {/* Celebratory Sky Ring Boost toast */}
+      <div className={`boost-toast ${readout.boost > 0.08 && hudVisible ? 'visible' : ''}`}>
+        <div className="boost-toast-label">
+          <Sparkles size={13} />
+          <span>
+            {readout.pathComplete
+              ? `Path Complete · x${readout.streak} Boost!`
+              : readout.streak > 1
+              ? `Sky Boost · x${readout.streak} Streak`
+              : 'Sky Boost!'}
+          </span>
+        </div>
+        <div className="boost-bar-track">
+          <div
+            className="boost-bar-fill"
+            style={{ width: `${Math.min(100, Math.round(readout.boost * 100))}%` }}
+          />
+        </div>
+      </div>
 
       <div className={`hud-root ${hudVisible ? '' : 'hidden'}`}>
         {/* Top Row: Brand + Telemetry + Subtle Hint */}
@@ -150,6 +196,15 @@ export const HUD: React.FC = () => {
                   {String(readout.heading).padStart(3, '0')}° {headingToCardinal(readout.heading)}
                 </span>
               </div>
+              {readout.ringsCleared > 0 && (
+                <>
+                  <div className="telemetry-sep" />
+                  <div className="telemetry-item">
+                    <span className="telemetry-label">RINGS</span>
+                    <span className="telemetry-value">{readout.ringsCleared}</span>
+                  </div>
+                </>
+              )}
             </div>
           </div>
 
@@ -332,6 +387,56 @@ export const HUD: React.FC = () => {
                     ))}
                   </div>
                 </div>
+
+                {/* Sky Rings */}
+                <div className="dock-section">
+                  <div className="dock-header">
+                    <span>Sky Rings</span>
+                    <button
+                      className="dock-mini-btn"
+                      onClick={() => {
+                        if (!ringsEnabled) setRingsEnabled(true);
+                        respawnRings();
+                      }}
+                      title="Spawn a fresh ring path ahead (G)"
+                    >
+                      <Sparkles size={11} />
+                      <span>New Path</span>
+                    </button>
+                  </div>
+                  <div className="segmented" style={{ gridTemplateColumns: 'repeat(2, 1fr)' }}>
+                    <button
+                      className={`seg-btn ${ringsEnabled ? 'active' : ''}`}
+                      onClick={() => setRingsEnabled(true)}
+                    >
+                      On
+                    </button>
+                    <button
+                      className={`seg-btn ${!ringsEnabled ? 'active' : ''}`}
+                      onClick={() => setRingsEnabled(false)}
+                    >
+                      Off
+                    </button>
+                  </div>
+                </div>
+
+                {/* Draw Distance */}
+                <div className="dock-section">
+                  <div className="dock-header">
+                    <span>Draw Distance</span>
+                  </div>
+                  <div className="segmented">
+                    {DISTANCE_LIST.map((d) => (
+                      <button
+                        key={d.id}
+                        className={`seg-btn ${drawDistance === d.id ? 'active' : ''}`}
+                        onClick={() => setDrawDistance(d.id)}
+                      >
+                        {d.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
               </div>
             )}
 
@@ -411,6 +516,12 @@ export const HUD: React.FC = () => {
                 <span>Hide / Show HUD</span>
                 <div className="help-keys">
                   <span className="hint-kbd">H</span>
+                </div>
+              </div>
+              <div className="help-row">
+                <span>New Sky Ring Path Ahead</span>
+                <div className="help-keys">
+                  <span className="hint-kbd">G</span>
                 </div>
               </div>
               <div className="help-row">

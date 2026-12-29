@@ -1,13 +1,18 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
-import { BiomeId, flightTelemetry, useFlightStore } from '../store/useFlightStore';
+import { BiomeId, DrawDistanceId, flightTelemetry, useFlightStore } from '../store/useFlightStore';
 import { BIOMES, sampleTerrainColor, sampleTerrainHeight } from './biomes';
 import { hash2D } from './noise';
 
 const CHUNK_SIZE = 180;
 const CHUNK_SEGMENTS = 28;
-const VIEW_RADIUS = 3; // 7x7 chunks = 1260 x 1260 world units around plane
+
+const VIEW_RADIUS_BY_SETTING: Record<DrawDistanceId, number> = {
+  normal: 3, // 7x7 chunks (1260u)
+  far: 4, // 9x9 chunks (1620u)
+  ultra: 5, // 11x11 chunks (1980u)
+};
 
 interface TreeInstance {
   x: number;
@@ -249,7 +254,9 @@ const TerrainChunk: React.FC<{
 export const TerrainManager: React.FC = () => {
   const biome = useFlightStore((s) => s.biome);
   const seed = useFlightStore((s) => s.seed);
+  const drawDistance = useFlightStore((s) => s.drawDistance);
   const biomeDef = BIOMES[biome];
+  const viewRadius = VIEW_RADIUS_BY_SETTING[drawDistance];
 
   const [centerChunk, setCenterChunk] = useState<[number, number]>([0, 0]);
   const centerRef = useRef<[number, number]>([0, 0]);
@@ -323,8 +330,8 @@ export const TerrainManager: React.FC = () => {
     const needed = new Set<string>();
     const list: ChunkData[] = [];
 
-    for (let dz = -VIEW_RADIUS; dz <= VIEW_RADIUS; dz++) {
-      for (let dx = -VIEW_RADIUS; dx <= VIEW_RADIUS; dx++) {
+    for (let dz = -viewRadius; dz <= viewRadius; dz++) {
+      for (let dx = -viewRadius; dx <= viewRadius; dx++) {
         const cx = ccx + dx;
         const cz = ccz + dz;
         const key = `${biome}:${seed}:${cx},${cz}`;
@@ -340,7 +347,8 @@ export const TerrainManager: React.FC = () => {
     }
 
     // Prune far-away chunks to keep memory steady
-    if (cacheRef.current.size > 90) {
+    const maxCache = (viewRadius * 2 + 1) * (viewRadius * 2 + 1) + 45;
+    if (cacheRef.current.size > maxCache) {
       for (const [key, chunk] of cacheRef.current.entries()) {
         if (!needed.has(key)) {
           chunk.geometry.dispose();
@@ -350,7 +358,7 @@ export const TerrainManager: React.FC = () => {
     }
 
     return list;
-  }, [centerChunk, biome, seed]);
+  }, [centerChunk, biome, seed, viewRadius]);
 
   return (
     <group>
@@ -370,7 +378,7 @@ export const TerrainManager: React.FC = () => {
         rotation={[-Math.PI / 2, 0, 0]}
         position={[0, biomeDef.waterLevel, 0]}
       >
-        <planeGeometry args={[2800, 2800]} />
+        <circleGeometry args={[3400, 48]} />
         <meshStandardMaterial
           color={biomeDef.waterColor}
           roughness={0.22}

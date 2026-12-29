@@ -118,6 +118,10 @@ export const FlightController: React.FC = () => {
         useFlightStore.getState().toggleAudio();
       } else if (code === 'KeyR') {
         useFlightStore.getState().resetFlight();
+      } else if (code === 'KeyG') {
+        const s = useFlightStore.getState();
+        if (!s.ringsEnabled) s.setRingsEnabled(true);
+        s.respawnRings();
       } else if (code === 'Slash' && e.shiftKey) {
         useFlightStore.getState().setShowHelp(!useFlightStore.getState().showHelp);
       }
@@ -224,17 +228,43 @@ export const FlightController: React.FC = () => {
     let yawInput = 0;
 
     if (state.autopilot) {
-      // Zen Autopilot: gentle scenic S-curves & smooth terrain-hugging cruise altitude
-      const t = clock.elapsedTime;
-      const desiredRoll = Math.sin(t * 0.14) * 0.24 + Math.cos(t * 0.07) * 0.12;
-      rollInput = THREE.MathUtils.clamp((desiredRoll - rollRef.current) * 2.2, -0.6, 0.6);
+      const targetRing = state.ringsEnabled ? flightTelemetry.nextRingPos : null;
 
-      const targetGround = Math.max(groundHere, groundAhead, groundFar);
-      const scenicClearance = state.biome === 'canyon' ? 38 : 42;
-      const desiredAlt = Math.max(biomeDef.waterLevel + 32, targetGround + scenicClearance);
-      const altErr = desiredAlt - pos.y;
-      const desiredPitch = THREE.MathUtils.clamp(altErr * 0.014, -0.22, 0.28);
-      pitchInput = THREE.MathUtils.clamp((desiredPitch - pitchRef.current) * 2.5, -0.7, 0.7);
+      if (targetRing) {
+        // Gracefully steer through the glowing sky ring ribbon
+        const dx = targetRing.x - pos.x;
+        const dy = targetRing.y - pos.y;
+        const dz = targetRing.z - pos.z;
+        const horizDist = Math.max(1, Math.hypot(dx, dz));
+
+        // Desired yaw aligns -Z forward toward (dx, dz)
+        const desiredYaw = Math.atan2(-dx, -dz);
+        let yawDiff = desiredYaw - yawRef.current;
+        while (yawDiff > Math.PI) yawDiff -= Math.PI * 2;
+        while (yawDiff < -Math.PI) yawDiff += Math.PI * 2;
+
+        const desiredRoll = THREE.MathUtils.clamp(yawDiff * 1.4, -0.58, 0.58);
+        rollInput = THREE.MathUtils.clamp((desiredRoll - rollRef.current) * 3.0, -0.85, 0.85);
+        yawInput = THREE.MathUtils.clamp(yawDiff * 0.9, -0.45, 0.45);
+
+        // Aim smoothly at the ring's altitude while respecting terrain safety
+        const targetGround = Math.max(groundHere, groundAhead);
+        const safeY = Math.max(targetRing.y, targetGround + 16);
+        const desiredPitch = THREE.MathUtils.clamp(Math.atan2(safeY - pos.y, horizDist) * 1.15, -0.35, 0.38);
+        pitchInput = THREE.MathUtils.clamp((desiredPitch - pitchRef.current) * 3.0, -0.85, 0.85);
+      } else {
+        // Zen Autopilot: gentle scenic S-curves & smooth terrain-hugging cruise altitude
+        const t = clock.elapsedTime;
+        const desiredRoll = Math.sin(t * 0.14) * 0.24 + Math.cos(t * 0.07) * 0.12;
+        rollInput = THREE.MathUtils.clamp((desiredRoll - rollRef.current) * 2.2, -0.6, 0.6);
+
+        const targetGround = Math.max(groundHere, groundAhead, groundFar);
+        const scenicClearance = state.biome === 'canyon' ? 38 : 42;
+        const desiredAlt = Math.max(biomeDef.waterLevel + 32, targetGround + scenicClearance);
+        const altErr = desiredAlt - pos.y;
+        const desiredPitch = THREE.MathUtils.clamp(altErr * 0.014, -0.22, 0.28);
+        pitchInput = THREE.MathUtils.clamp((desiredPitch - pitchRef.current) * 2.5, -0.7, 0.7);
+      }
 
       throttleRef.current = THREE.MathUtils.lerp(throttleRef.current, 0.58, dt * 1.5);
     } else {
@@ -284,13 +314,28 @@ export const FlightController: React.FC = () => {
     // Bank-to-turn coupling + rudder yaw
     yawRef.current += (Math.sin(rollRef.current) * spec.bankTurnRate + yawInput * spec.yawRate) * dt;
 
-    // Speed dynamics: throttle + gentle gravity acceleration on dives/climbs
-    const targetSpeed = THREE.MathUtils.lerp(spec.minSpeed, spec.maxSpeed, throttleRef.current);
+    // Ring boost decay & exhilaration surge
+    if (flightTelemetry.boostTimer > 0) {
+      flightTelemetry.boostTimer = Math.max(0, flightTelemetry.boostTimer - dt);
+    } else if (flightTelemetry.boostStrength > 0.001) {
+      flightTelemetry.boostStrength = THREE.MathUtils.lerp(
+        flightTelemetry.boostStrength,
+        0,
+        dt * 1.4
+      );
+      if (flightTelemetry.boostStrength < 0.005) flightTelemetry.boostStrength = 0;
+    }
+
+    // Speed dynamics: throttle + gentle gravity acceleration + sky-ring boost surge!
+    const boostBonus = flightTelemetry.boostStrength * 34;
+    const targetSpeed =
+      THREE.MathUtils.lerp(spec.minSpeed, spec.maxSpeed, throttleRef.current) + boostBonus;
     const pitchAccel = -Math.sin(pitchRef.current) * spec.glideGravity * 4.5;
+    const speedLerp = flightTelemetry.boostStrength > 0.1 ? 3.8 : 1.6;
     speedRef.current = THREE.MathUtils.clamp(
-      THREE.MathUtils.lerp(speedRef.current, targetSpeed + pitchAccel, dt * 1.6),
+      THREE.MathUtils.lerp(speedRef.current, targetSpeed + pitchAccel, dt * speedLerp),
       spec.minSpeed * 0.85,
-      spec.maxSpeed * 1.15
+      spec.maxSpeed * 1.15 + 38
     );
 
     // Subtle ridge/thermal lift for glider over sunny hills
@@ -348,8 +393,8 @@ export const FlightController: React.FC = () => {
     upVec.set(0, 1, 0).applyQuaternion(flightTelemetry.quaternion);
 
     if (state.cameraMode === 'chase') {
-      const dist = state.aircraft === 'glider' ? 14.5 : 12.2;
-      const height = 3.6;
+      const dist = (state.aircraft === 'glider' ? 14.5 : 12.2) + flightTelemetry.boostStrength * 2.4;
+      const height = 3.6 - flightTelemetry.boostStrength * 0.35;
       camTargetPos
         .copy(pos)
         .addScaledVector(forwardVec, -dist)
@@ -405,10 +450,11 @@ export const FlightController: React.FC = () => {
       camera.up.lerp(new THREE.Vector3(0, 1, 0), 1 - Math.exp(-dt * 6));
     }
 
-    // Subtle dynamic FOV based on airspeed
+    // Dynamic FOV based on airspeed + exhilarating boost punch
     if (camera instanceof THREE.PerspectiveCamera) {
-      const targetFov = 58 + ((speedRef.current - 20) / 35) * 10;
-      camera.fov = THREE.MathUtils.lerp(camera.fov, targetFov, dt * 3);
+      const targetFov =
+        58 + ((speedRef.current - 20) / 40) * 10 + flightTelemetry.boostStrength * 12;
+      camera.fov = THREE.MathUtils.lerp(camera.fov, targetFov, dt * 4.2);
       camera.updateProjectionMatrix();
     }
   });

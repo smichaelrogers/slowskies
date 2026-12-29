@@ -343,6 +343,12 @@ const WingtipTrails: React.FC<{ aircraft: AircraftId }> = ({ aircraft }) => {
     (rightGeo.attributes.position as THREE.BufferAttribute).needsUpdate = true;
     leftGeo.computeBoundingSphere();
     rightGeo.computeBoundingSphere();
+
+    // Brighten wingtip trails into golden-white vapor during sky-ring boost
+    const mat = leftLine.material as THREE.LineBasicMaterial;
+    const boost = flightTelemetry.boostStrength;
+    mat.opacity = 0.28 + boost * 0.55;
+    mat.color.setRGB(1, 1 - boost * 0.08, 1 - boost * 0.32);
   });
 
   return (

@@ -5,6 +5,7 @@ export type BiomeId = 'hills' | 'archipelago' | 'canyon';
 export type AircraftId = 'prop' | 'glider' | 'paper';
 export type WeatherId = 'clear' | 'misty' | 'cloudy' | 'rain';
 export type CameraMode = 'chase' | 'cockpit' | 'orbit' | 'cinematic';
+export type DrawDistanceId = 'normal' | 'far' | 'ultra';
 
 export interface FlightTelemetry {
   position: THREE.Vector3;
@@ -22,6 +23,13 @@ export interface FlightTelemetry {
   pitchInput: number;
   rollInput: number;
   yawInput: number;
+  boostStrength: number; // 0..1 active speed boost surge
+  boostTimer: number; // seconds remaining of peak boost
+  ringStreak: number;
+  ringsCleared: number;
+  lastRingEventId: number;
+  lastRingPathComplete: boolean;
+  nextRingPos: THREE.Vector3 | null;
 }
 
 /**
@@ -44,6 +52,13 @@ export const flightTelemetry: FlightTelemetry = {
   pitchInput: 0,
   rollInput: 0,
   yawInput: 0,
+  boostStrength: 0,
+  boostTimer: 0,
+  ringStreak: 0,
+  ringsCleared: 0,
+  lastRingEventId: 0,
+  lastRingPathComplete: false,
+  nextRingPos: null,
 };
 
 interface FlightStore {
@@ -61,6 +76,9 @@ interface FlightStore {
   controlsOpen: boolean;
   showHelp: boolean;
   resetCounter: number;
+  ringsEnabled: boolean;
+  ringRespawnCounter: number;
+  drawDistance: DrawDistanceId;
 
   setBiome: (biome: BiomeId) => void;
   setAircraft: (aircraft: AircraftId) => void;
@@ -79,6 +97,9 @@ interface FlightStore {
   setControlsOpen: (open: boolean) => void;
   setShowHelp: (show: boolean) => void;
   resetFlight: () => void;
+  setRingsEnabled: (enabled: boolean) => void;
+  respawnRings: () => void;
+  setDrawDistance: (dist: DrawDistanceId) => void;
 }
 
 const CAMERA_MODES: CameraMode[] = ['chase', 'cockpit', 'orbit', 'cinematic'];
@@ -98,6 +119,9 @@ export const useFlightStore = create<FlightStore>((set) => ({
   controlsOpen: true,
   showHelp: false,
   resetCounter: 0,
+  ringsEnabled: true,
+  ringRespawnCounter: 0,
+  drawDistance: 'far',
 
   setBiome: (biome) => set({ biome }),
   setAircraft: (aircraft) => set({ aircraft }),
@@ -120,4 +144,7 @@ export const useFlightStore = create<FlightStore>((set) => ({
   setControlsOpen: (controlsOpen) => set({ controlsOpen }),
   setShowHelp: (showHelp) => set({ showHelp }),
   resetFlight: () => set((s) => ({ resetCounter: s.resetCounter + 1 })),
+  setRingsEnabled: (ringsEnabled) => set({ ringsEnabled }),
+  respawnRings: () => set((s) => ({ ringRespawnCounter: s.ringRespawnCounter + 1 })),
+  setDrawDistance: (drawDistance) => set({ drawDistance }),
 }));

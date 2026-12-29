@@ -1,7 +1,7 @@
 import React, { useMemo, useRef } from 'react';
 import { useFrame, useThree } from '@react-three/fiber';
 import * as THREE from 'three';
-import { flightTelemetry, useFlightStore, WeatherId } from '../store/useFlightStore';
+import { DrawDistanceId, flightTelemetry, useFlightStore, WeatherId } from '../store/useFlightStore';
 import { BIOMES } from './biomes';
 
 interface SkyPalette {
@@ -145,56 +145,204 @@ const SKY_FRAGMENT_SHADER = /* glsl */ `
   }
 `;
 
-const CLOUD_COUNT = 56;
-const CLOUD_SPAN = 1100;
+const MAX_CLOUD_CLUSTERS = 96;
+const PUFFS_PER_CLOUD = 7;
+const TOTAL_PUFFS = MAX_CLOUD_CLUSTERS * PUFFS_PER_CLOUD;
 
-interface CloudSeed {
+const DRAW_DISTANCE_CONFIG: Record<
+  DrawDistanceId,
+  { cloudCount: number; cloudSpan: number; fogScale: number }
+> = {
+  normal: { cloudCount: 54, cloudSpan: 1850, fogScale: 1.0 },
+  far: { cloudCount: 76, cloudSpan: 2650, fogScale: 0.78 },
+  ultra: { cloudCount: 96, cloudSpan: 3450, fogScale: 0.64 },
+};
+
+interface PuffOffset {
+  ox: number;
+  oy: number;
+  oz: number;
+  rx: number;
+  ry: number;
+  rz: number;
+}
+
+interface CloudCluster {
   x: number;
   y: number;
   z: number;
-  sx: number;
-  sy: number;
-  sz: number;
+  scale: number;
   rotY: number;
   speed: number;
+  puffs: PuffOffset[];
 }
 
+const CLOUD_VERTEX_SHADER = /* glsl */ `
+  varying vec3 vWorldNormal;
+  varying vec3 vWorldPos;
+  varying float vLocalY;
+
+  void main() {
+    vLocalY = position.y;
+    vec4 worldPos = modelMatrix * instanceMatrix * vec4(position, 1.0);
+    vWorldPos = worldPos.xyz;
+    vWorldNormal = normalize(mat3(modelMatrix) * mat3(instanceMatrix) * normal);
+    gl_Position = projectionMatrix * viewMatrix * worldPos;
+  }
+`;
+
+const CLOUD_FRAGMENT_SHADER = /* glsl */ `
+  uniform vec3 uTopColor;
+  uniform vec3 uBottomColor;
+  uniform vec3 uSunDir;
+  uniform vec3 uSunColor;
+  uniform vec3 uFogColor;
+  uniform float uFogDensity;
+  uniform float uOpacity;
+  uniform vec2 uAnchorXZ;
+  uniform float uFadeStart;
+  uniform float uFadeEnd;
+
+  varying vec3 vWorldNormal;
+  varying vec3 vWorldPos;
+  varying float vLocalY;
+
+  void main() {
+    vec3 N = normalize(vWorldNormal);
+    vec3 V = normalize(cameraPosition - vWorldPos);
+    vec3 L = normalize(uSunDir);
+
+    // Soft painterly wrap lighting + vertical billow gradient (no harsh dark undersides)
+    float sunWrap = clamp(dot(N, L) * 0.5 + 0.5, 0.0, 1.0);
+    float upBias = clamp(N.y * 0.5 + 0.5, 0.0, 1.0);
+    float puffLift = clamp(vLocalY * 0.45 + 0.55, 0.0, 1.0);
+    float shade = clamp(upBias * 0.55 + sunWrap * 0.3 + puffLift * 0.25, 0.0, 1.0);
+
+    vec3 col = mix(uBottomColor, uTopColor, smoothstep(0.12, 0.88, shade));
+
+    // Warm sun-rim / silver lining glow when looking toward the sun
+    float backLight = pow(max(dot(-V, L), 0.0), 4.0);
+    float rim = 1.0 - max(dot(N, V), 0.0);
+    col += uSunColor * (backLight * 0.38 + rim * backLight * 0.45);
+
+    // Soft Fresnel edge feathering so puffs blend like fluffy painted cotton
+    float edgeSoft = smoothstep(0.06, 0.58, abs(dot(N, V)));
+
+    // Smooth radial fade before wrap boundary so clouds NEVER pop in or out
+    float horizDist = length(vWorldPos.xz - uAnchorXZ);
+    float edgeWrapFade = 1.0 - smoothstep(uFadeStart, uFadeEnd, horizDist);
+
+    // Match scene FogExp2 so distant clouds dissolve seamlessly into the horizon
+    float dist = length(cameraPosition - vWorldPos);
+    float fogFactor = 1.0 - exp(-pow(dist * uFogDensity, 2.0));
+    col = mix(col, uFogColor, clamp(fogFactor, 0.0, 1.0));
+
+    float alpha = uOpacity * edgeSoft * edgeWrapFade * (1.0 - fogFactor * 0.65);
+    if (alpha < 0.01) discard;
+
+    gl_FragColor = vec4(col, alpha);
+  }
+`;
+
 const dummy = new THREE.Object3D();
+const tmpPuffPos = new THREE.Vector3();
 
 /**
- * Stylized low-poly cloud deck wrapping infinitely around the aircraft.
+ * Dreamy multi-puff cumulus clouds with custom painterly backlit shading & soft edges.
  */
-const CloudField: React.FC<{ cloudTint: THREE.Color }> = ({ cloudTint }) => {
+const CloudField: React.FC<{
+  cloudTop: THREE.Color;
+  cloudBottom: THREE.Color;
+  sunDir: THREE.Vector3;
+  sunColor: THREE.Color;
+  fogColor: THREE.Color;
+  fogDensityRef: React.MutableRefObject<number>;
+}> = ({ cloudTop, cloudBottom, sunDir, sunColor, fogColor, fogDensityRef }) => {
   const weather = useFlightStore((s) => s.weather);
+  const drawDistance = useFlightStore((s) => s.drawDistance);
   const meshRef = useRef<THREE.InstancedMesh>(null);
-  const matRef = useRef<THREE.MeshStandardMaterial>(null);
 
-  const clouds = useMemo<CloudSeed[]>(() => {
-    const arr: CloudSeed[] = [];
-    for (let i = 0; i < CLOUD_COUNT; i++) {
-      // Deterministic pseudo-random cloud cluster positions
-      const a = Math.sin(i * 12.9898) * 43758.5453;
-      const b = Math.sin(i * 78.233 + 1.7) * 43758.5453;
-      const c = Math.sin(i * 45.164 + 3.1) * 43758.5453;
-      const rx = a - Math.floor(a);
-      const rz = b - Math.floor(b);
-      const ry = c - Math.floor(c);
+  const clusters = useMemo<CloudCluster[]>(() => {
+    const rand = (s: number) => {
+      const v = Math.sin(s * 127.1 + 311.7) * 43758.5453123;
+      return v - Math.floor(v);
+    };
+
+    const arr: CloudCluster[] = [];
+    for (let i = 0; i < MAX_CLOUD_CLUSTERS; i++) {
+      const rx = rand(i * 11 + 1);
+      const rz = rand(i * 11 + 2);
+      const ry = rand(i * 11 + 3);
+      const rot = rand(i * 11 + 4) * Math.PI * 2;
+      const baseScale = 0.85 + rand(i * 11 + 5) * 0.95;
+
+      // Build a natural flat-bottomed, billowing cumulus silhouette from 7 puffs
+      const puffs: PuffOffset[] = [
+        // Central billowing crown
+        { ox: 0, oy: 2.2, oz: 0, rx: 11.5, ry: 7.5, rz: 10.0 },
+        // Secondary upper dome
+        { ox: 7.5, oy: 1.5, oz: 1.5, rx: 9.5, ry: 6.4, rz: 8.5 },
+        // Left shoulder puff
+        { ox: -9.5, oy: 0.5, oz: -1.0, rx: 9.2, ry: 5.2, rz: 8.2 },
+        // Right tail wisp
+        { ox: 15.0, oy: -0.4, oz: -1.8, rx: 7.8, ry: 3.8, rz: 6.8 },
+        // Left tail wisp
+        { ox: -16.5, oy: -0.6, oz: 2.0, rx: 7.2, ry: 3.6, rz: 6.4 },
+        // Front fluffy belly
+        { ox: -2.0, oy: 0.0, oz: 7.0, rx: 8.5, ry: 4.5, rz: 7.2 },
+        // Back fluffy belly
+        { ox: 3.5, oy: 0.2, oz: -6.8, rx: 8.2, ry: 4.4, rz: 7.0 },
+      ].map((p, idx) => {
+        const j = (rand(i * 31 + idx * 7) - 0.5) * 2.2;
+        return {
+          ox: p.ox + j,
+          oy: p.oy + (rand(i * 31 + idx * 7 + 1) - 0.5) * 1.1,
+          oz: p.oz + (rand(i * 31 + idx * 7 + 2) - 0.5) * 2.2,
+          rx: p.rx * (0.88 + rand(i * 31 + idx * 7 + 3) * 0.26),
+          ry: p.ry * (0.88 + rand(i * 31 + idx * 7 + 4) * 0.26),
+          rz: p.rz * (0.88 + rand(i * 31 + idx * 7 + 5) * 0.26),
+        };
+      });
 
       arr.push({
-        x: (rx - 0.5) * CLOUD_SPAN,
-        y: 118 + ry * 62,
-        z: (rz - 0.5) * CLOUD_SPAN,
-        sx: 18 + (i % 7) * 4.8,
-        sy: 5.5 + (i % 5) * 1.6,
-        sz: 12 + (i % 6) * 3.5,
-        rotY: rx * Math.PI * 2,
-        speed: 1.5 + (i % 4) * 0.6,
+        // Normalized [-0.5, 0.5] positions scaled dynamically by cloudSpan
+        x: rx - 0.5,
+        y: 122 + ry * 78,
+        z: rz - 0.5,
+        scale: baseScale,
+        rotY: rot,
+        speed: 1.4 + (i % 4) * 0.55,
+        puffs,
       });
     }
     return arr;
   }, []);
 
-  const cloudGeo = useMemo(() => new THREE.DodecahedronGeometry(1, 1), []);
+  // Smooth subdivided sphere for soft cottony shading (no sharp faceted potato edges!)
+  const puffGeo = useMemo(() => new THREE.IcosahedronGeometry(1, 2), []);
+
+  const cloudMat = useMemo(
+    () =>
+      new THREE.ShaderMaterial({
+        vertexShader: CLOUD_VERTEX_SHADER,
+        fragmentShader: CLOUD_FRAGMENT_SHADER,
+        transparent: true,
+        depthWrite: false,
+        uniforms: {
+          uTopColor: { value: new THREE.Color('#fff5e8') },
+          uBottomColor: { value: new THREE.Color('#d4a7a1') },
+          uSunDir: { value: new THREE.Vector3(0.5, 0.25, -0.8) },
+          uSunColor: { value: new THREE.Color('#ffad6b') },
+          uFogColor: { value: new THREE.Color('#f29e74') },
+          uFogDensity: { value: 0.0012 },
+          uOpacity: { value: 0.85 },
+          uAnchorXZ: { value: new THREE.Vector2(0, 0) },
+          uFadeStart: { value: 800 },
+          uFadeEnd: { value: 1200 },
+        },
+      }),
+    []
+  );
 
   useFrame(({ clock }) => {
     const mesh = meshRef.current;
@@ -202,48 +350,68 @@ const CloudField: React.FC<{ cloudTint: THREE.Color }> = ({ cloudTint }) => {
     const px = flightTelemetry.position.x;
     const pz = flightTelemetry.position.z;
     const t = clock.elapsedTime;
+    const cfg = DRAW_DISTANCE_CONFIG[drawDistance];
+    const span = cfg.cloudSpan;
+    const activeCount = cfg.cloudCount;
 
     const weatherScale =
-      weather === 'cloudy' ? 1.45 : weather === 'rain' ? 1.6 : weather === 'misty' ? 1.15 : 0.95;
+      weather === 'cloudy' ? 1.38 : weather === 'rain' ? 1.52 : weather === 'misty' ? 1.12 : 1.0;
 
-    for (let i = 0; i < CLOUD_COUNT; i++) {
-      const c = clouds[i];
-      // Wrap relative to aircraft so clouds are endless
+    mesh.count = activeCount * PUFFS_PER_CLOUD;
+
+    let idx = 0;
+    for (let i = 0; i < activeCount; i++) {
+      const c = clusters[i];
+      const baseX = c.x * span;
+      const baseZ = c.z * span;
       const wx =
         px +
-        ((((c.x + t * c.speed - px) % CLOUD_SPAN) + CLOUD_SPAN * 1.5) % CLOUD_SPAN) -
-        CLOUD_SPAN * 0.5;
+        ((((baseX + t * c.speed - px) % span) + span * 1.5) % span) -
+        span * 0.5;
       const wz =
         pz +
-        ((((c.z - pz) % CLOUD_SPAN) + CLOUD_SPAN * 1.5) % CLOUD_SPAN) -
-        CLOUD_SPAN * 0.5;
+        ((((baseZ - pz) % span) + span * 1.5) % span) -
+        span * 0.5;
 
-      dummy.position.set(wx, c.y, wz);
-      dummy.rotation.set(0, c.rotY, 0);
-      dummy.scale.set(c.sx * weatherScale, c.sy * weatherScale, c.sz * weatherScale);
-      dummy.updateMatrix();
-      mesh.setMatrixAt(i, dummy.matrix);
+      const cosR = Math.cos(c.rotY);
+      const sinR = Math.sin(c.rotY);
+      const s = c.scale * weatherScale;
+
+      for (let p = 0; p < PUFFS_PER_CLOUD; p++) {
+        const puff = c.puffs[p];
+        const rx = (puff.ox * cosR - puff.oz * sinR) * s;
+        const rz = (puff.ox * sinR + puff.oz * cosR) * s;
+
+        tmpPuffPos.set(wx + rx, c.y + puff.oy * s, wz + rz);
+        dummy.position.copy(tmpPuffPos);
+        dummy.rotation.set(0, c.rotY, 0);
+        dummy.scale.set(puff.rx * s, puff.ry * s, puff.rz * s);
+        dummy.updateMatrix();
+        mesh.setMatrixAt(idx++, dummy.matrix);
+      }
     }
     mesh.instanceMatrix.needsUpdate = true;
 
-    if (matRef.current) {
-      matRef.current.color.copy(cloudTint);
-      matRef.current.opacity =
-        weather === 'cloudy' ? 0.9 : weather === 'rain' ? 0.85 : weather === 'misty' ? 0.68 : 0.78;
-    }
+    cloudMat.uniforms.uTopColor.value.copy(cloudTop);
+    cloudMat.uniforms.uBottomColor.value.copy(cloudBottom);
+    cloudMat.uniforms.uSunDir.value.copy(sunDir);
+    cloudMat.uniforms.uSunColor.value.copy(sunColor);
+    cloudMat.uniforms.uFogColor.value.copy(fogColor);
+    cloudMat.uniforms.uFogDensity.value = fogDensityRef.current;
+    cloudMat.uniforms.uAnchorXZ.value.set(px, pz);
+    // Start fading smoothly well before the wrap half-span (0.5 * span) so pop-in is impossible
+    cloudMat.uniforms.uFadeStart.value = span * 0.3;
+    cloudMat.uniforms.uFadeEnd.value = span * 0.47;
+    cloudMat.uniforms.uOpacity.value =
+      weather === 'cloudy' ? 0.92 : weather === 'rain' ? 0.88 : weather === 'misty' ? 0.72 : 0.84;
   });
 
   return (
-    <instancedMesh ref={meshRef} args={[cloudGeo, undefined, CLOUD_COUNT]} frustumCulled={false}>
-      <meshStandardMaterial
-        ref={matRef}
-        flatShading
-        roughness={0.95}
-        transparent
-        opacity={0.78}
-        depthWrite={false}
-      />
-    </instancedMesh>
+    <instancedMesh
+      ref={meshRef}
+      args={[puffGeo, cloudMat, TOTAL_PUFFS]}
+      frustumCulled={false}
+    />
   );
 };
 
@@ -302,7 +470,7 @@ const RainEffect: React.FC = () => {
 };
 
 export const SkyAndWeather: React.FC = () => {
-  const { scene } = useThree();
+  const { scene, camera } = useThree();
   const skyDomeRef = useRef<THREE.Mesh>(null);
   const sunLightRef = useRef<THREE.DirectionalLight>(null);
   const hemiLightRef = useRef<THREE.HemisphereLight>(null);
@@ -318,7 +486,10 @@ export const SkyAndWeather: React.FC = () => {
     starOpacity: 0,
   });
 
-  const cloudTintRef = useRef(new THREE.Color('#fff4ea'));
+  const cloudTopRef = useRef(new THREE.Color('#fff6ea'));
+  const cloudBottomRef = useRef(new THREE.Color('#d8a8a8'));
+  const sunDirRef = useRef(new THREE.Vector3(0.5, 0.25, -0.8));
+  const fogDensityRef = useRef(0.00145);
 
   const skyMaterial = useMemo(
     () =>
@@ -339,9 +510,15 @@ export const SkyAndWeather: React.FC = () => {
   );
 
   useFrame(() => {
-    const { timeOfDay, weather, biome } = useFlightStore.getState();
+    const { timeOfDay, weather, biome, drawDistance } = useFlightStore.getState();
     const biomeDef = BIOMES[biome];
+    const distCfg = DRAW_DISTANCE_CONFIG[drawDistance];
     const pal = paletteRef.current;
+
+    if (camera instanceof THREE.PerspectiveCamera && camera.far !== 6000) {
+      camera.far = 6000;
+      camera.updateProjectionMatrix();
+    }
 
     sampleSkyPalette(timeOfDay, weather, biomeDef.fogTint, pal);
 
@@ -352,6 +529,7 @@ export const SkyAndWeather: React.FC = () => {
     const sunZ = -0.62;
     const sunDir = skyMaterial.uniforms.uSunDir.value as THREE.Vector3;
     sunDir.set(sunX, sunY, sunZ).normalize();
+    sunDirRef.current.copy(sunDir);
 
     skyMaterial.uniforms.uZenith.value.copy(pal.zenith);
     skyMaterial.uniforms.uHorizon.value.copy(pal.horizon);
@@ -381,30 +559,48 @@ export const SkyAndWeather: React.FC = () => {
       hemiLightRef.current.intensity = pal.ambientIntensity;
     }
 
-    // Cloud tint: warm white tinted by horizon & sun
-    cloudTintRef.current
+    // Painterly cloud colors: luminous sunlit tops & dreamy atmospheric undersides
+    const dayGlow = THREE.MathUtils.clamp((pal.sunIntensity - 0.25) / 1.4, 0, 1);
+    cloudTopRef.current
       .set('#ffffff')
-      .lerp(pal.horizon, 0.35)
-      .lerp(pal.sunColor, 0.2);
-    if (weather === 'rain') {
-      cloudTintRef.current.multiplyScalar(0.72);
+      .lerp(pal.sunColor, 0.35)
+      .lerp(pal.horizon, 0.18);
+    if (dayGlow < 0.25) {
+      // Soft moonlit silver-blue at night
+      cloudTopRef.current.lerp(new THREE.Color('#5a6b8f'), 1 - dayGlow * 4);
     }
 
-    // Seamless atmospheric horizon fog
-    const targetDensity =
+    cloudBottomRef.current
+      .copy(pal.zenith)
+      .lerp(pal.horizon, 0.58)
+      .lerp(new THREE.Color('#ffffff'), 0.18 * dayGlow);
+
+    if (weather === 'rain') {
+      cloudTopRef.current.lerp(new THREE.Color('#8e9dad'), 0.55);
+      cloudBottomRef.current.lerp(new THREE.Color('#526070'), 0.65);
+    } else if (weather === 'cloudy') {
+      cloudTopRef.current.lerp(new THREE.Color('#eef2f6'), 0.3);
+      cloudBottomRef.current.lerp(new THREE.Color('#9faab8'), 0.35);
+    }
+
+    // Seamless atmospheric horizon fog scaled by draw distance
+    const baseDensity =
       weather === 'misty'
-        ? 0.0029
+        ? 0.0028
         : weather === 'rain'
-        ? 0.0026
+        ? 0.0024
         : weather === 'cloudy'
-        ? 0.0019
-        : 0.00145;
+        ? 0.0018
+        : 0.00135;
+    const targetDensity = baseDensity * distCfg.fogScale;
 
     if (!(scene.fog instanceof THREE.FogExp2)) {
       scene.fog = new THREE.FogExp2(pal.horizon.getHex(), targetDensity);
+      fogDensityRef.current = targetDensity;
     } else {
       scene.fog.color.copy(pal.horizon);
       scene.fog.density = THREE.MathUtils.lerp(scene.fog.density, targetDensity, 0.06);
+      fogDensityRef.current = scene.fog.density;
     }
     scene.background = pal.horizon;
   });
@@ -412,13 +608,20 @@ export const SkyAndWeather: React.FC = () => {
   return (
     <>
       <mesh ref={skyDomeRef} material={skyMaterial} frustumCulled={false}>
-        <sphereGeometry args={[1800, 32, 20]} />
+        <sphereGeometry args={[3600, 32, 20]} />
       </mesh>
 
       <directionalLight ref={sunLightRef} intensity={1.4} />
       <hemisphereLight ref={hemiLightRef} intensity={0.75} />
 
-      <CloudField cloudTint={cloudTintRef.current} />
+      <CloudField
+        cloudTop={cloudTopRef.current}
+        cloudBottom={cloudBottomRef.current}
+        sunDir={sunDirRef.current}
+        sunColor={paletteRef.current.sunColor}
+        fogColor={paletteRef.current.horizon}
+        fogDensityRef={fogDensityRef}
+      />
       <RainEffect />
     </>
   );
